@@ -1,0 +1,33 @@
+# Minimal image for a clock that crashes at start-up: Wi-Fi, OTA and the crash report, no panel.
+# Flash it while the clock is in safe mode, then `nc <ip> 8090`. When a full image flashed from here crashes
+# on its first start, the bootloader rolls back to this one and the port shows that crash.
+esphome:
+  name: lich-van-nien
+  friendly_name: "Lunar Calendar Clock"
+  comment: "Recovery image"
+  build_path: build/lich-van-nien-recovery
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+external_components:
+  - source:
+      type: local
+      path: components
+    components: [crash_report]
+
+crash_report:
+
+logger:
+
+ota:
+  - platform: esphome
+    encryption:
+      key: !secret clock_api_key
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  reboot_timeout: 0s

@@ -23,7 +23,7 @@ In HA: ESPHome device "Lunar Calendar Clock" (`*.lunar_calendar_clock_*`).
 | `tools/` | `mkelf.py` (ESP32 image to ELF), `pinscan.py`, `DumpAll.java` (Ghidra headless), `sim.py` + `layout.py` (64x32 layout preview) |
 
 `secrets.yaml` (mode 600, not in git) holds the credentials: Wi-Fi, `clock_web_password` (web login),
-`clock_api_key` (api + OTA encryption); `secrets.example.yaml` lists the keys. The master copy is the Bitwarden
+`clock_api_key` (OTA encryption), `clock_mqtt_broker` / `clock_mqtt_username` / `clock_mqtt_password` (Mosquitto); `secrets.example.yaml` lists the keys. The master copy is the Bitwarden
 Secure Note "ESPHome secrets" (one hidden field per key), and the same file is `/config/esphome/secrets.yaml`
 on HA, shared by the other ESPHome devices. `tools/secrets.sh` (Bitwarden CLI, `brew install bitwarden-cli`,
 `bw login` once) moves it around:
@@ -67,11 +67,15 @@ tone at every full hour, except in the night mode window and while an alarm ring
 The three tones are the stock firmware's (table at `0x3ffbdc30` in `analysis/app1.elf`, played from a 1 ms timer),
 converted to RTTTL in `clock_util::alarm_tone()`: Tone 1 C6-D6-G6, Tone 2 D6-G6-E6, Tone 3 E6-E6-D6.
 The fourth alarm tone, "Cho con" (Phạm Trọng Cầu, ~56 s), is the melody read off the truongca.com piano sheet,
-two octaves up; the `Play Cho con` button plays it once. Any other melody plays through the `play_rtttl` action.
+two octaves up; the `Play Cho con` button plays it once. Any other melody plays when published to the MQTT topic
+`lich-van-nien/play_rtttl`.
 
-The `Message` text entity (or action `esphome.lich_van_nien_show_message`) beeps and scrolls a message with
+The `Message` text entity (`text.set_value`) beeps and scrolls a message with
 Vietnamese letters three times, then clears it. KEY: stop sound, else clear message, else display on/off.
-HA entity IDs for the pages are substitutions at the top of the YAML. Preview layouts with `tools/sim.py`.
+HA keeps showing the last message, because clearing it does not reach HA.
+The clock reaches Home Assistant through MQTT over WebSocket (`packages/mqtt.yaml`), from any network, and has no
+native API. The data pages read the retained topics `lich-van-nien/in/{pm25,co2,temperature,humidity}`, published
+every minute by the HA automation "Clock data". Time comes from NTP and the RTC. Preview layouts with `tools/sim.py`.
 
 ## Hardware (from the stock firmware)
 
@@ -89,27 +93,36 @@ bundle for downloads (fonts, toolchains):
 security find-certificate -a -p /System/Library/Keychains/SystemRootCertificates.keychain \
   /Library/Keychains/System.keychain > /tmp/ca.pem
 export REQUESTS_CA_BUNDLE=/tmp/ca.pem SSL_CERT_FILE=/tmp/ca.pem
-uvx --native-tls esphome@2026.9.1 compile lich-van-nien.yaml
-uvx --native-tls esphome@2026.9.1 upload lich-van-nien.yaml --device 192.168.100.202
+uvx --native-tls esphome@2026.11.0 compile lich-van-nien.yaml
+uvx --native-tls esphome@2026.11.0 upload lich-van-nien.yaml --device 192.168.100.202
 ```
 
 Away from home, tunnel through the router (its host key is stored under `192.168.100.1`):
 
 ```sh
 ssh -f -N -o HostKeyAlias=192.168.100.1 -L 3232:192.168.100.202:3232 -L 18080:192.168.100.202:80 openwrt
-uvx --native-tls esphome@2026.9.1 upload lich-van-nien.yaml --device 127.0.0.1
+uvx --native-tls esphome@2026.11.0 upload lich-van-nien.yaml --device 127.0.0.1
 ```
 
 After changing the YAML or components, copy them to `/config/esphome/` on HA too.
 
-If the clock stays down after an OTA (only port 3232 answers, no API or web UI), the new firmware is in
-safe mode after a boot loop. Known cause: esp-hub75 0.3.5 crashes at boot when the second DMA buffer
-(`double_buffer`) can't be allocated, which depends on how much RAM a build leaves. `bit_depth: 6` keeps the
-buffers small; watch `Heap largest block`. Unplug and replug it: OTA rollback is on, so a firmware that never
-reached "Boot seems successful" (1 min) is replaced by the previous one. Check which one runs with the
-`Firmware` sensor (build time) and `Reset reason`, then flash again while watching `esphome logs`.
+**Black panel, only port 3232 answers:** the firmware is in safe mode after a boot loop. Read why on port 8090
+(`components/crash_report`, works in safe mode too): `nc <ip> 8090` prints the ESP-IDF reset reason, how far the
+previous start got and the crash record.
 
-OTA uploads are encrypted with the api key (no OTA password). The web UI and its `/update` need a login:
+- Found on 2026-12-25: reset reason 9 (brownout) in the panel driver's setup, 141 ms after boot, on every *soft*
+  reset. The panel keeps its power, so its shift registers still hold the last row, and the driver's pin setup
+  presumably pulls OE low and lights that row at full current. `includes/panel_clear.h` now clears the registers
+  first; before that every full image failed to start (3 of 3 recorded starts were brownouts), and after it 7 of 7 soft
+  resets worked. Before, only a power cycle helped. The
+  resets themselves came from `api:`, which reboots after 15 min without Home Assistant.
+- esp-hub75 0.3.5 also crashes when the second DMA buffer (`double_buffer`) can't be allocated. `bit_depth: 6`
+  keeps the buffers small; watch `Heap largest block`.
+- `recovery.yaml` is a minimal image (Wi-Fi, OTA, crash report, no panel). Flash it in safe mode, leave it running
+  for over a minute, then flash the full image: if that one fails on its first start, OTA rollback returns to the
+  recovery image, whose port 8090 shows how far it got.
+
+OTA uploads are encrypted with `clock_api_key` (no OTA password). The web UI and its `/update` need a login:
 user `admin`, password `clock_web_password` in `/config/esphome/secrets.yaml` (digest auth, e.g.
 `curl --digest -u admin:… http://192.168.100.202/sensor/Temperature`). The web `/update` upload is the
 fallback if `esphome upload` ever fails.
