@@ -2,11 +2,6 @@ substitutions:
   name: "lich-van-nien"
   friendly_name: "Lunar Calendar Clock"
   device_description: "LongSmart LICH VAN NIEN V2.0 (LS-LVN-P510), ESP32 + P5 HUB75 64x32"
-  # HA entities shown on the data pages
-  pm_in_entity: sensor.pth9bw_pm2_5                     # indoor PM2.5 (PTH9BW, portable)
-  co2_entity: sensor.pth9bw_carbon_dioxide
-  temp_entity: sensor.pth9bw_temperature               # falls back to the clock's own sensor
-  hum_entity: sensor.pth9bw_humidity
 
 # Pinout recovered from the stock firmware v2.18, see clock-backup/PINOUT.md.
 # Stock firmware backup: clock-backup/lichvannien_v2.18_full.bin (esptool write_flash 0 <file>).
@@ -16,18 +11,33 @@ esphome:
   friendly_name: ${friendly_name}
   comment: ${device_description}
   min_version: 2026.9.0
+  # Start-up stages for crash_report. Setup order: panel 400, Wi-Fi 250, last components -100
+  on_boot:
+    - {priority: 800, then: [lambda: "crash_report::mark(1);"]}
+    # Prevents a brownout loop after a soft reset, see includes/panel_clear.h. OE, LAT, CLK, then R/G/B and A-D
+    - priority: 401
+      then:
+        - lambda: |-
+            panel_clear::run(15, 4, 16, {2, 26, 27, 14, 12, 13, 23, 19, 5, 17}, 64);
+            crash_report::mark(2);
+    - {priority: 399, then: [lambda: "crash_report::mark(3);"]}
+    - {priority: 251, then: [lambda: "crash_report::mark(4);"]}
+    - {priority: 249, then: [lambda: "crash_report::mark(5);"]}
+    - {priority: -200, then: [lambda: "crash_report::mark(6);"]}
   includes:
     - includes/amlich.h
     - includes/clock_util.h
     - includes/events.h
+    - includes/panel_clear.h
 
 esp32:
   board: esp32dev
   framework:
     type: esp-idf
 
-# Alarms (packages/alarm.yaml): on/off, time, days, tone each
+# MQTT to Home Assistant, and alarms (packages/alarm.yaml): on/off, time, days, tone each
 packages:
+  mqtt: !include packages/mqtt.yaml
   alarm1: !include {file: packages/alarm.yaml, vars: {n: "1", time: "06:30:00"}}
   alarm2: !include {file: packages/alarm.yaml, vars: {n: "2", time: "07:00:00"}}
   alarm3: !include {file: packages/alarm.yaml, vars: {n: "3", time: "13:30:00"}}
@@ -36,33 +46,19 @@ external_components:
   - source:
       type: local
       path: components
-    components: [rx8025]
+    components: [rx8025, crash_report]
+
+# Reset reason and crash record on TCP port 8090, also in safe mode: nc <ip> 8090
+crash_report:
 
 logger:
   level: INFO
 
-api:
-  encryption:
-    key: !secret clock_api_key
-  actions:
-    - action: play_rtttl
-      variables:
-        song: string
-      then:
-        - rtttl.play: !lambda "return song;"
-    # Scroll a message (Vietnamese diacritics OK) three times with a beep
-    - action: show_message
-      variables:
-        message: string
-      then:
-        - text.set:
-            id: message_text
-            value: !lambda "return message;"
-
 ota:
-  # Uploads are authenticated and encrypted with the api encryption key
+  # Uploads are authenticated and encrypted with this key
   - platform: esphome
     encryption:
+      key: !secret clock_api_key
   # Upload from the web UI (login required) or
   # `curl --digest -u admin:<clock_web_password> -F file=@firmware.ota.bin http://<ip>/update`
   - platform: web_server
@@ -70,6 +66,8 @@ ota:
 wifi:
   ssid: !secret wifi_ssid
   password: !secret wifi_password
+  # Never reboot for lack of Wi-Fi: the clock works on its own
+  reboot_timeout: 0s
   ap:
     ssid: "Lich Van Nien Fallback"
     password: "lichvannien"
@@ -88,7 +86,7 @@ i2c:
   scl: GPIO22
 
 time:
-  - platform: homeassistant
+  - platform: sntp
     id: ha_time
     timezone: Asia/Ho_Chi_Minh
     on_time_sync:
@@ -157,6 +155,13 @@ globals:
   - id: alarm_start
     type: uint32_t
     initial_value: "0"
+
+# Play an RTTTL song: publish it to this topic
+mqtt:
+  on_message:
+    - topic: lich-van-nien/play_rtttl
+      then:
+        - rtttl.play: !lambda "return x;"
 
 interval:
   # 20 fps so the message marquee scrolls smoothly
@@ -956,27 +961,31 @@ sensor:
     entity_category: diagnostic
     lambda: return id(applied_brightness);
 
+  - platform: uptime
+    name: "Uptime"
+    update_interval: 60s
+    entity_category: diagnostic
   - platform: wifi_signal
     name: "WiFi signal"
     update_interval: 60s
     entity_category: diagnostic
 
-  # Data from Home Assistant for the bottom pages
-  - platform: homeassistant
+  # Data from Home Assistant for the bottom pages: the automation "Clock data" publishes these topics retained
+  - platform: mqtt_subscribe
     id: ha_pm_in
-    entity_id: ${pm_in_entity}
+    topic: lich-van-nien/in/pm25
     internal: true
-  - platform: homeassistant
+  - platform: mqtt_subscribe
     id: ha_co2
-    entity_id: ${co2_entity}
+    topic: lich-van-nien/in/co2
     internal: true
-  - platform: homeassistant
+  - platform: mqtt_subscribe
     id: ha_temp
-    entity_id: ${temp_entity}
+    topic: lich-van-nien/in/temperature
     internal: true
-  - platform: homeassistant
+  - platform: mqtt_subscribe
     id: ha_hum
-    entity_id: ${hum_entity}
+    topic: lich-van-nien/in/humidity
     internal: true
 
 # DHT21 (AM2301) on the empty SEN header, GPIO32. Uncomment if a sensor is fitted.
